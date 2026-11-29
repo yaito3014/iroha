@@ -181,8 +181,10 @@ class GroupMembers:
     def __call__(self, user: str) -> bool:
         return user in self._current()
 
-    def name(self, user: str) -> str | None:
-        return self._current().get(user)
+    def names(self) -> Mapping[str, str]:
+        """All members, {uid: username}. While Authentik is down, every call
+        past the ttl retries it, so callers take this once per request."""
+        return self._current()
 
 
 def authentik_group_fetcher(
@@ -255,7 +257,7 @@ class MediaMTXClient:
 
 class Members(Protocol):
     def __call__(self, user: str) -> bool: ...
-    def name(self, user: str) -> str | None: ...
+    def names(self) -> Mapping[str, str]: ...
 
 
 class _Conn(NamedTuple):
@@ -320,12 +322,14 @@ class App:
             # and RTSP send it as the password, WHIP as a Bearer token.
             key = _field(req, "password") or _field(req, "token")
             user = self.store.owner(key)
-            ok = user is not None and self.members(user)
-            if ok and user is not None:
-                name = self.members.name(user) or ""
-                ok = self._remember(
+            name = None if user is None else self.members.names().get(user)
+            ok = (
+                user is not None
+                and name is not None
+                and self._remember(
                     key, _field(req, "id"), _Conn(user, name, _field(req, "protocol"))
                 )
+            )
         elif action == "api":
             ok = _api_ip_allowed(_field(req, "ip"))
         else:
@@ -361,13 +365,13 @@ class App:
             conn = self._conns.get(conn_id)
         return conn.user if conn else None
 
-    def _shown_owner(self, conn_id: str) -> str:
+    def _shown_owner(self, conn_id: str, names: Mapping[str, str]) -> str:
         """The username to show for a connection's publisher, or ""."""
         with self._lock:
             conn = self._conns.get(conn_id)
         if conn is None:
             return ""
-        return self.members.name(conn.user) or conn.name
+        return names.get(conn.user) or conn.name
 
     def _kick(self, protocol: str, conn_id: str) -> None:
         endpoints = KICK_ENDPOINTS.get(protocol)
@@ -393,12 +397,7 @@ class App:
             self._save_conns()
         for cid, conn in mine:
             self._kick(conn.protocol, cid)
-        log.info(
-            "reset key user=%r uid=%s, kicked %d session(s)",
-            self.members.name(user),
-            user,
-            len(mine),
-        )
+        log.info("reset key uid=%s, kicked %d session(s)", user, len(mine))
         return key
 
     def prune(self) -> None:
@@ -428,8 +427,11 @@ class App:
             if ended:
                 self._save_conns()
 
-    def api_list(self, path: str) -> tuple[int, object]:
-        """One of the panel's MediaMTX lists, with keys removed."""
+    def api_list(
+        self, path: str, names: Mapping[str, str] | None = None
+    ) -> tuple[int, object]:
+        """One of the panel's MediaMTX lists, with keys removed. `names` is
+        the streamers' member list if the caller already has it."""
         if path not in LIST_ENDPOINTS:
             return 404, None
         try:
@@ -439,6 +441,8 @@ class App:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list):
             return 502, None
+        if names is None:
+            names = self.members.names()
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -447,7 +451,7 @@ class App:
             # MediaMTX's own "user" is the client-sent user=, which anyone can
             # set; replace it with who the key belongs to.
             if "user" in item:
-                item["user"] = self._shown_owner(str(item.get("id")))
+                item["user"] = self._shown_owner(str(item.get("id")), names)
         return 200, data
 
     def api_kick(self, user: str, kind: str, conn_id: str) -> int:
@@ -469,9 +473,7 @@ class App:
             self.api.post(f"/v3/{kind}/kick/{conn_id}")
         except UpstreamError as e:
             return 404 if e.status == 404 else 502
-        log.info(
-            "kick %s %s by user=%r uid=%s", kind, conn_id, self.members.name(user), user
-        )
+        log.info("kick %s %s by uid=%s", kind, conn_id, user)
         return 200
 
     def _reads_from(self, user: str, kind: str, conn_id: str) -> bool:
@@ -541,27 +543,33 @@ def make_auth_server(address: tuple[str, int], app: App) -> ThreadingHTTPServer:
 KICK_PATH = re.compile(r"/api/v3/([a-z]+)/kick/([^/]+)")
 
 
+class _Caller(NamedTuple):
+    uid: str
+    names: Mapping[str, str]  # the streamers' member list, looked up once
+
+
 def make_keys_server(address: tuple[str, int], app: App) -> ThreadingHTTPServer:
-    def me(user: str, key: str | None) -> dict[str, object]:
+    def me(caller: _Caller, key: str | None) -> dict[str, object]:
         # "admin" only decides which kick buttons the panel shows; api_kick
         # checks it again.
         return {
-            "user": app.members.name(user) or "",
+            "user": caller.names[caller.uid],
             "key": key,
-            "admin": app.admins(user),
+            "admin": app.admins(caller.uid),
         }
 
     class KeysHandler(_Handler):
-        def user(self) -> str | None:
+        def caller(self) -> _Caller | None:
             """The caller, or None after replying with an error."""
-            user = (self.headers.get("X-Authentik-Uid") or "").strip()
-            if not user:
+            uid = (self.headers.get("X-Authentik-Uid") or "").strip()
+            if not uid:
                 self.reply(401)
                 return None
-            if not app.members(user):
+            names = app.members.names()
+            if uid not in names:
                 self.reply(403)
                 return None
-            return user
+            return _Caller(uid, names)
 
         def from_panel(self) -> bool:
             # A cross-site form cannot set this header without a CORS preflight,
@@ -574,11 +582,11 @@ def make_keys_server(address: tuple[str, int], app: App) -> ThreadingHTTPServer:
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/keys/me":
-                if user := self.user():
-                    self.reply(200, me(user, app.store.get(user)))
+                if caller := self.caller():
+                    self.reply(200, me(caller, app.store.get(caller.uid)))
             elif path.startswith("/api/"):
-                if self.user():
-                    self.reply(*app.api_list(path.removeprefix("/api")))
+                if caller := self.caller():
+                    self.reply(*app.api_list(path.removeprefix("/api"), caller.names))
             else:
                 self.reply(404)
 
@@ -586,11 +594,11 @@ def make_keys_server(address: tuple[str, int], app: App) -> ThreadingHTTPServer:
             path = urllib.parse.urlsplit(self.path).path
             kick = KICK_PATH.fullmatch(path)
             if path == "/keys/me/reset":
-                if (user := self.user()) and self.from_panel():
-                    self.reply(200, me(user, app.reset_key(user)))
+                if (caller := self.caller()) and self.from_panel():
+                    self.reply(200, me(caller, app.reset_key(caller.uid)))
             elif kick:
-                if (user := self.user()) and self.from_panel():
-                    self.reply(app.api_kick(user, kick[1], kick[2]))
+                if (caller := self.caller()) and self.from_panel():
+                    self.reply(app.api_kick(caller.uid, kick[1], kick[2]))
             else:
                 self.reply(404)
 

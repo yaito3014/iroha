@@ -34,13 +34,13 @@ NAMES = {ALICE: "alice", BOB: "bob"}
 class FakeMembers:
     def __init__(self, *users: str) -> None:
         self.users = set(users)
-        self.names = dict(NAMES)
+        self.usernames = dict(NAMES)
 
     def __call__(self, user: str) -> bool:
         return user in self.users
 
-    def name(self, user: str) -> str | None:
-        return self.names.get(user) if user in self.users else None
+    def names(self) -> dict[str, str]:
+        return {u: self.usernames[u] for u in self.users if u in self.usernames}
 
 
 class FakeApi:
@@ -151,11 +151,10 @@ class GroupMembersTest(unittest.TestCase):
 
     def test_names_follow_the_same_list(self) -> None:
         m = self.members()
-        self.assertEqual(m.name(ALICE), "alice")
-        self.assertIsNone(m.name(BOB))
+        self.assertEqual(m.names(), {ALICE: "alice"})
         self.result = {ALICE: "alice2"}  # renamed in Authentik
         self.clock.now += 61
-        self.assertEqual(m.name(ALICE), "alice2")
+        self.assertEqual(m.names(), {ALICE: "alice2"})
         self.assertTrue(m(ALICE))
         self.assertEqual(self.calls, 2)
 
@@ -170,7 +169,7 @@ class GroupMembersTest(unittest.TestCase):
         with self.assertLogs("keys", "WARNING"):
             self.assertFalse(m(ALICE))
         with self.assertLogs("keys", "WARNING"):
-            self.assertIsNone(m.name(ALICE))
+            self.assertEqual(m.names(), {})
 
     def test_outage_without_any_answer_denies(self) -> None:
         self.result = OSError("down")
@@ -370,9 +369,9 @@ class AuthorizeTest(unittest.TestCase):
         app = self.app
 
         class ResettingMembers(FakeMembers):
-            def __call__(self, user: str) -> bool:
-                app.reset_key(user)
-                return True
+            def names(self) -> dict[str, str]:
+                app.reset_key(ALICE)
+                return super().names()
 
         self.app.members = ResettingMembers(ALICE)
         self.assertFalse(self.app.authorize(publish(self.alice, id="late")))
@@ -490,7 +489,7 @@ class ApiFilterTest(unittest.TestCase):
         return [i["user"] for i in body["items"]]
 
     def test_a_renamed_streamer_keeps_their_stream_and_key(self) -> None:
-        self.streamers.names[ALICE] = "alice2"
+        self.streamers.usernames[ALICE] = "alice2"
         self.assertEqual(self.rtmp_users(), ["alice2", "bob"])
         self.assertEqual(self.app.api_kick(ALICE, "rtmpconns", A), 200)
         self.assertTrue(self.app.authorize(publish(self.store.get(ALICE) or "")))
@@ -807,6 +806,42 @@ class ServersTest(unittest.TestCase):
             self.assertEqual(self.api.posts, [])
             self.assertEqual(Http.request(kick, "POST", b"", panel)[0], 200)
             self.assertEqual(self.api.posts, [f"/v3/rtmpconns/kick/{A}"])
+
+    def test_an_authentik_outage_costs_one_lookup_per_request(self) -> None:
+        # Past its ttl, every look at the member list retries Authentik (each
+        # up to its timeout), so a request must look once, not once per
+        # publisher it lists.
+        clock = Clock()
+        calls: list[float] = []
+
+        def fetch() -> dict[str, str]:
+            calls.append(clock.now)
+            if len(calls) > 1:
+                raise OSError("down")
+            return dict(NAMES)
+
+        self.app.members = GroupMembers(fetch, ttl=60, max_stale=3600, clock=clock)
+        self.app.authorize(publish(self.store.reset(ALICE), id=A))
+        self.app.authorize(publish(self.store.reset(BOB), id=B))
+        self.api.data["/v3/rtmpconns/list"] = live_conns(A, B)
+        self.assertEqual(len(calls), 1)
+        clock.now += 61
+        alice = {"X-Authentik-Uid": ALICE}
+        with (
+            running(make_keys_server(("127.0.0.1", 0), self.app)) as url,
+            self.assertLogs("keys", "WARNING"),
+        ):
+            status, _, body = Http.request(
+                url + "/api/v3/rtmpconns/list", headers=alice
+            )
+            self.assertEqual(status, 200)
+            users = [i["user"] for i in json.loads(body)["items"]]
+            self.assertEqual(users, ["alice", "bob"])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(Http.request(url + "/keys/me", headers=alice)[0], 200)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(self.app.authorize(publish(self.store.get(ALICE) or "")))
+            self.assertEqual(len(calls), 4)
 
 
 if __name__ == "__main__":
