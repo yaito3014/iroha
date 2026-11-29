@@ -2,12 +2,13 @@
 
 Each member of the Authentik "streamers" group gets one stream key. OBS sends
 it as `<any name>?pass=<key>`; the key alone identifies the streamer, and the
-stream name is free. Two listeners keep the halves apart:
+stream name is free. Users are known by their Authentik uid, which a rename
+does not change; usernames are only shown. Two listeners keep the halves apart:
 
 - :8000 /auth is MediaMTX's HTTP auth hook (authMethod: http). Only MediaMTX
   calls it; Caddy has no route to it.
 - :8001 serves the panel, reached only through Caddy's forward auth, which
-  sets X-Authentik-Username (and strips any client-sent copy): /keys/me is the
+  sets X-Authentik-Uid (and strips any client-sent copy): /keys/me is the
   caller's key, and /api/v3/... is a filtered view of MediaMTX's API. The
   filter passes only the lists the panel reads, blanks every connection's
   query (where RTMP carries the key), names the streamer behind each
@@ -88,7 +89,7 @@ def _replace_json(path: Path, data: object, *, durable: bool) -> None:
 
 
 class KeyStore:
-    """{username: key} in a JSON file, readable by its owner only.
+    """{uid: key} in a JSON file, readable by its owner only.
 
     Keys are stored as-is so the panel can show them again.
     """
@@ -138,7 +139,8 @@ class KeyStore:
 
 
 class GroupMembers:
-    """Cached "is this user in the group" over a fetch of the member list.
+    """Cached "is this user in the group" and "what is their username", over a
+    fetch of the member list ({uid: username}).
 
     If a refresh fails, the last good list stays in use until it is max_stale
     old, so a short Authentik outage does not stop streams from starting.
@@ -146,7 +148,7 @@ class GroupMembers:
 
     def __init__(
         self,
-        fetch: Callable[[], set[str]],
+        fetch: Callable[[], Mapping[str, str]],
         ttl: float = 60,
         max_stale: float = 3600,
         clock: Callable[[], float] = time.monotonic,
@@ -156,15 +158,16 @@ class GroupMembers:
         self._max_stale = max_stale
         self._clock = clock
         self._lock = threading.Lock()
-        self._members: frozenset[str] = frozenset()
+        # Replaced on each fetch, never changed in place.
+        self._members: Mapping[str, str] = {}
         self._fetched_at: float | None = None
 
-    def __call__(self, user: str) -> bool:
+    def _current(self) -> Mapping[str, str]:
         now = self._clock()
         with self._lock:
             if self._fetched_at is None or now - self._fetched_at >= self._ttl:
                 try:
-                    self._members = frozenset(self._fetch())
+                    self._members = dict(self._fetch())
                     self._fetched_at = now
                 except (OSError, ValueError) as e:
                     log.warning("group lookup failed: %s", e)
@@ -172,18 +175,25 @@ class GroupMembers:
                         self._fetched_at is None
                         or now - self._fetched_at >= self._max_stale
                     ):
-                        return False
-            return user in self._members
+                        return {}
+            return self._members
+
+    def __call__(self, user: str) -> bool:
+        return user in self._current()
+
+    def name(self, user: str) -> str | None:
+        return self._current().get(user)
 
 
 def authentik_group_fetcher(
     base_url: str, group: str, token: str, timeout: float = 10
-) -> Callable[[], set[str]]:
-    """Active members of one Authentik group, via a token that may view it."""
+) -> Callable[[], dict[str, str]]:
+    """Active members of one Authentik group ({uid: username}), via a token
+    that may view it."""
     query = urllib.parse.urlencode({"name": group, "include_users": "true"})
     url = f"{base_url}/api/v3/core/groups/?{query}"
 
-    def fetch() -> set[str]:
+    def fetch() -> dict[str, str]:
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as res:
@@ -192,7 +202,7 @@ def authentik_group_fetcher(
             e.close()
             raise OSError(f"HTTP {e.code} from {url}") from None
         return {
-            u["username"]
+            u["uid"]: u["username"]
             for g in data.get("results", [])
             if g.get("name") == group
             for u in g.get("users_obj") or []
@@ -245,10 +255,12 @@ class MediaMTXClient:
 
 class Members(Protocol):
     def __call__(self, user: str) -> bool: ...
+    def name(self, user: str) -> str | None: ...
 
 
 class _Conn(NamedTuple):
     user: str
+    name: str  # the username when it was published, shown if it is gone
     protocol: str
 
 
@@ -278,7 +290,7 @@ class App:
             return {
                 str(cid): _Conn(*(str(v) for v in conn))
                 for cid, conn in data.items()
-                if isinstance(conn, list) and len(conn) == 2
+                if isinstance(conn, list) and len(conn) == len(_Conn._fields)
             }
         except FileNotFoundError:
             return {}
@@ -302,7 +314,7 @@ class App:
     def authorize(self, req: Mapping[str, object]) -> bool:
         """Decide one MediaMTX auth request (its JSON body, decoded)."""
         action = _field(req, "action")
-        user = None
+        user = name = None
         if action == "publish":
             # The query's user= is ignored: the key alone says who this is. RTMP
             # and RTSP send it as the password, WHIP as a Bearer token.
@@ -310,8 +322,9 @@ class App:
             user = self.store.owner(key)
             ok = user is not None and self.members(user)
             if ok and user is not None:
+                name = self.members.name(user) or ""
                 ok = self._remember(
-                    key, _field(req, "id"), user, _field(req, "protocol")
+                    key, _field(req, "id"), _Conn(user, name, _field(req, "protocol"))
                 )
         elif action == "api":
             ok = _api_ip_allowed(_field(req, "ip"))
@@ -319,26 +332,27 @@ class App:
             ok = False
         # Never log the key.
         log.info(
-            "%s %s path=%r user=%r ip=%s protocol=%s",
+            "%s %s path=%r user=%r uid=%s ip=%s protocol=%s",
             "allow" if ok else "deny",
             action,
             _field(req, "path"),
+            name,
             user,
             _field(req, "ip"),
             _field(req, "protocol"),
         )
         return ok
 
-    def _remember(self, key: str, conn_id: str, user: str, protocol: str) -> bool:
+    def _remember(self, key: str, conn_id: str, conn: _Conn) -> bool:
         """Record a publish, unless its key was reset since it was checked."""
         # Under the lock reset_key holds while it replaces the key and takes
         # the connections to kick: either this one is among them, or the
         # key no longer matches here. The membership check before it is slow
         # (Authentik), so it stays outside.
         with self._lock:
-            if self.store.owner(key) != user:
+            if self.store.owner(key) != conn.user:
                 return False
-            self._conns[conn_id] = _Conn(user, protocol)
+            self._conns[conn_id] = conn
             self._save_conns()
         return True
 
@@ -346,6 +360,14 @@ class App:
         with self._lock:
             conn = self._conns.get(conn_id)
         return conn.user if conn else None
+
+    def _shown_owner(self, conn_id: str) -> str:
+        """The username to show for a connection's publisher, or ""."""
+        with self._lock:
+            conn = self._conns.get(conn_id)
+        if conn is None:
+            return ""
+        return self.members.name(conn.user) or conn.name
 
     def _kick(self, protocol: str, conn_id: str) -> None:
         endpoints = KICK_ENDPOINTS.get(protocol)
@@ -371,7 +393,12 @@ class App:
             self._save_conns()
         for cid, conn in mine:
             self._kick(conn.protocol, cid)
-        log.info("reset key user=%r, kicked %d session(s)", user, len(mine))
+        log.info(
+            "reset key user=%r uid=%s, kicked %d session(s)",
+            self.members.name(user),
+            user,
+            len(mine),
+        )
         return key
 
     def prune(self) -> None:
@@ -420,7 +447,7 @@ class App:
             # MediaMTX's own "user" is the client-sent user=, which anyone can
             # set; replace it with who the key belongs to.
             if "user" in item:
-                item["user"] = self.owner_of(str(item.get("id"))) or ""
+                item["user"] = self._shown_owner(str(item.get("id")))
         return 200, data
 
     def api_kick(self, user: str, kind: str, conn_id: str) -> int:
@@ -442,7 +469,9 @@ class App:
             self.api.post(f"/v3/{kind}/kick/{conn_id}")
         except UpstreamError as e:
             return 404 if e.status == 404 else 502
-        log.info("kick %s %s by user=%r", kind, conn_id, user)
+        log.info(
+            "kick %s %s by user=%r uid=%s", kind, conn_id, self.members.name(user), user
+        )
         return 200
 
     def _reads_from(self, user: str, kind: str, conn_id: str) -> bool:
@@ -516,12 +545,16 @@ def make_keys_server(address: tuple[str, int], app: App) -> ThreadingHTTPServer:
     def me(user: str, key: str | None) -> dict[str, object]:
         # "admin" only decides which kick buttons the panel shows; api_kick
         # checks it again.
-        return {"user": user, "key": key, "admin": app.admins(user)}
+        return {
+            "user": app.members.name(user) or "",
+            "key": key,
+            "admin": app.admins(user),
+        }
 
     class KeysHandler(_Handler):
         def user(self) -> str | None:
             """The caller, or None after replying with an error."""
-            user = (self.headers.get("X-Authentik-Username") or "").strip()
+            user = (self.headers.get("X-Authentik-Uid") or "").strip()
             if not user:
                 self.reply(401)
                 return None

@@ -72,7 +72,7 @@ const api = async (p, post) => {
   return post ? r : r.json();
 };
 let me = null, admin = false;  // the signed-in streamer, from /keys/me
-const isMine = (pub) => !!pub && me !== null && pub.c.user === me;
+const isMine = (pub) => !!pub && !!me && pub.c.user === me;
 // Kick buttons: on your own stream and its viewers, or on everything for a
 // member of live-admins (the keys service checks again).
 const canKick = (pub) => admin || isMine(pub);
