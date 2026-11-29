@@ -16,12 +16,12 @@
     # The panel's data, both from the keys service: the caller's own stream key
     # (/keys/*) and a filtered view of MediaMTX's API (/api/*), which never
     # shows anyone's key. forward_auth replaces any client-sent
-    # X-Authentik-Username with Authentik's, which the keys service trusts.
+    # X-Authentik-Uid with Authentik's, which the keys service trusts.
     @panel_data path /api/* /keys/*
     handle @panel_data {
         forward_auth https://{{ID_HOST}} {
             uri /outpost.goauthentik.io/auth/caddy
-            copy_headers X-Authentik-Username
+            copy_headers X-Authentik-Uid
             trusted_proxies private_ranges
             header_up Host {upstream_hostport}
         }

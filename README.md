@@ -137,8 +137,10 @@ curl -X POST http://127.0.0.1:9997/v3/rtmpconns/kick/<id>   # ids: .../rtmpconns
 ```
 
 Keys are kept as-is in the `live-keys` volume (`keys.json`), so the panel can
-show them again; `ops/update.sh` backs the volume up. Anyone with that file or
-a backup of it can read every key. If it is lost, streamers create new keys.
+show them again; `ops/update.sh` backs the volume up. They are filed under each
+user's Authentik `uid`, so renaming a user in Authentik keeps their key. Anyone
+with that file or a backup of it can read every key. If it is lost, streamers
+create new keys.
 
 ### Setup
 
